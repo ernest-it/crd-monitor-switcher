@@ -1,0 +1,4 @@
+# runtime state normally lives in %LOCALAPPDATA%\CrdMonitorSwitcher, but just in case
+*.log
+saved-*
+*.flag
