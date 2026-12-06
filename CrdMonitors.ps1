@@ -4,14 +4,17 @@
              disable screen saver + display-off timeout
     local  : restore the saved layout (falls back to Windows "Extend"),
              the screen saver / display-off settings, and window positions
-    watch  : (started by remote) keep windows inside the resized monitor until disconnect
+    watch  : (started by remote) until disconnect, keep windows inside the resized monitor
+             and switch back to the single monitor if other displays come back on
     list   : show active displays
 
   -KeepMonitor : part of the monitor name to keep (see `list`); empty = current primary display
+  -Force       : run remote/local even if the newest Chrome Remote Desktop event says otherwise
 #>
 param(
     [ValidateSet('remote','local','watch','list')][string]$Mode = 'list',
-    [string]$KeepMonitor = ''
+    [string]$KeepMonitor = '',
+    [switch]$Force
 )
 
 $Dir = Join-Path $env:LOCALAPPDATA 'CrdMonitorSwitcher'
@@ -58,7 +61,10 @@ public static class DisplayCfg {
     [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref TARGET_NAME req);
 
     const uint QDC_ONLY_ACTIVE_PATHS = 0x2;
-    const uint SDC_TOPOLOGY_EXTEND = 0x4, SDC_USE_SUPPLIED = 0x20, SDC_APPLY = 0x80, SDC_ALLOW_CHANGES = 0x400;
+    // SDC_SAVE_TO_DATABASE: make Windows remember the layout for the connected set of monitors. Without it,
+    // a monitor that drops out and reconnects (some do when they lose signal) makes Windows re-apply the
+    // layout it remembered, turning every display back on in the middle of a session.
+    const uint SDC_TOPOLOGY_EXTEND = 0x4, SDC_USE_SUPPLIED = 0x20, SDC_APPLY = 0x80, SDC_SAVE_TO_DATABASE = 0x200, SDC_ALLOW_CHANGES = 0x400;
     const uint MODE_SOURCE = 1;
 
     static void Query(out PATH_INFO[] paths, out MODE_INFO[] modes) {
@@ -114,7 +120,7 @@ public static class DisplayCfg {
                 int np = rd.ReadInt32(), nm = rd.ReadInt32();
                 var p = FromBytes<PATH_INFO>(rd.ReadBytes(np * Marshal.SizeOf(typeof(PATH_INFO))), np);
                 var m = FromBytes<MODE_INFO>(rd.ReadBytes(nm * Marshal.SizeOf(typeof(MODE_INFO))), nm);
-                r = SetDisplayConfig((uint)np, p, (uint)nm, m, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES);
+                r = SetDisplayConfig((uint)np, p, (uint)nm, m, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
             }
         }
         if (r != 0) r = SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_TOPOLOGY_EXTEND) == 0 ? 1 : r;
@@ -128,10 +134,37 @@ public static class DisplayCfg {
         var keep = string.IsNullOrEmpty(match)
             ? p.Where(x => m[x.src.modeInfoIdx].posX == 0 && m[x.src.modeInfoIdx].posY == 0).ToArray()
             : p.Where(x => Name(x).IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0).ToArray();
-        if (keep.Length == 0) throw new Exception("No active display matching '" + match + "'");
+        if (keep.Length == 0) {
+            if (string.IsNullOrEmpty(match)) throw new Exception("No active display at (0,0)");
+            return ActivateOnly(match);
+        }
         var k = keep[0];
         m[k.src.modeInfoIdx].posX = 0; m[k.src.modeInfoIdx].posY = 0;
-        return SetDisplayConfig(1, new[] { k }, (uint)m.Length, m, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES);
+        return SetDisplayConfig(1, new[] { k }, (uint)m.Length, m, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+    }
+
+    // The wanted display is connected but switched off (Windows fell back to the other monitors):
+    // turn it on as the only display and let Windows pick its mode.
+    static int ActivateOnly(string match) {
+        const uint QDC_ALL_PATHS = 0x1, PATH_ACTIVE = 0x1, IDX_INVALID = 0xffffffff;
+        uint np, nm;
+        int r = GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out np, out nm);
+        if (r != 0) throw new Exception("GetDisplayConfigBufferSizes failed: " + r);
+        var p = new PATH_INFO[np]; var m = new MODE_INFO[nm];
+        r = QueryDisplayConfig(QDC_ALL_PATHS, ref np, p, ref nm, m, IntPtr.Zero);
+        if (r != 0) throw new Exception("QueryDisplayConfig failed: " + r);
+        var keep = p.Take((int)np).Where(x => x.tgt.targetAvailable != 0 &&
+                       Name(x).IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0).ToArray();
+        if (keep.Length == 0) throw new Exception("No connected display matching '" + match + "'");
+        var k = keep[0];
+        k.flags |= PATH_ACTIVE; k.src.modeInfoIdx = IDX_INVALID; k.tgt.modeInfoIdx = IDX_INVALID;
+        return SetDisplayConfig(1, new[] { k }, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+    }
+
+    // Friendly names of the active displays
+    public static string[] Names() {
+        PATH_INFO[] p; MODE_INFO[] m; Query(out p, out m);
+        return p.Select(x => Name(x)).ToArray();
     }
 }
 '@
@@ -295,6 +328,27 @@ $SavedWindows = Join-Path $Dir 'saved-windows.txt'
 $RemoteFlag   = Join-Path $Dir 'remote-active.flag'
 $WatcherTask  = 'CRD - keep windows on screen'
 
+# A connect and a disconnect can fire within a second of each other (a connection that drops at once,
+# or a quick reconnect). Run remote/local one at a time, and let only the one that matches the newest
+# Chrome Remote Desktop event act, so the monitors never end up in the wrong state.
+# -Force skips that check, for running remote/local by hand.
+$mutex = $null
+if ($Mode -in 'remote','local') {
+    $mutex = New-Object System.Threading.Mutex($false, 'CrdMonitorSwitcher')
+    try { [void]$mutex.WaitOne(60000) } catch [System.Threading.AbandonedMutexException] {}
+    if (-not $Force) {
+        $last = $null
+        try {
+            $last = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'chromoting'; Id = 1, 2 } -MaxEvents 1 -ErrorAction Stop
+        } catch { }   # no events / log unreadable: carry on
+        $want = @{ remote = 1; local = 2 }[$Mode]
+        if ($last -and $last.Id -ne $want) {
+            Log "Skipped: the newest Chrome Remote Desktop event is $($last.Id) ($($last.TimeCreated.ToString('HH:mm:ss'))), so '$Mode' is out of date (use -Force to run anyway)"
+            exit 0
+        }
+    }
+}
+
 try {
     switch ($Mode) {
         'list'   { [DisplayCfg]::List() }
@@ -309,15 +363,38 @@ try {
             $r = [DisplayCfg]::KeepOnly($KeepMonitor)
             Log ("KeepOnly result: $r  ->  " + ([DisplayCfg]::List() -join ' | '))
             Disable-Idle
-            New-Item -ItemType File -Path $RemoteFlag -Force | Out-Null
+            # the flag holds the kept display's name, so the watcher can switch back to it
+            $kept = @([DisplayCfg]::Names())
+            Set-Content -Path $RemoteFlag -Value $(if ($kept.Count -eq 1) { $kept[0] } else { '' })
             Start-ScheduledTask -TaskName $WatcherTask
         }
         'watch'  {
-            # runs for the whole remote session; CRD resizes the LG whenever the client window changes
+            # runs for the whole remote session; CRD resizes the display whenever the client window changes
             Log "Window watcher started"
+            $keep = "$(Get-Content $RemoteFlag -ErrorAction SilentlyContinue | Select-Object -First 1)".Trim()
+            $lastErr = $null
             while (Test-Path $RemoteFlag) {
-                $n = [Windows]::FitOnScreen()
-                if ($n -gt 0) { Log "Pulled $n window(s) back on screen" }
+                # a failure here (e.g. the kept display briefly missing) must not end the watcher: log once, keep retrying
+                try {
+                    # the active displays can change mid-session (the CRD client, or a monitor reconnecting,
+                    # turns the others back on; the kept display drops out): switch back to the kept one.
+                    # Needs the kept display's name, so it's skipped for displays that don't report one.
+                    if ($keep) {
+                        $names = @([DisplayCfg]::Names())
+                        if (-not ($names.Count -eq 1 -and $names[0] -eq $keep) -and (Test-Path $RemoteFlag)) {
+                            $before = [DisplayCfg]::List() -join ' | '
+                            $r = [DisplayCfg]::KeepOnly($keep)
+                            if ($r -ne 0) { throw "KeepOnly failed ($r) while displays were: $before" }
+                            Log ("Displays were: $before; switched back  ->  " + ([DisplayCfg]::List() -join ' | '))
+                        }
+                    }
+                    $n = [Windows]::FitOnScreen()
+                    if ($n -gt 0) { Log "Pulled $n window(s) back on screen" }
+                    if ($lastErr) { Log "Recovered"; $lastErr = $null }
+                } catch {
+                    $msg = $_.Exception.Message
+                    if ($msg -ne $lastErr) { Log "ERROR (still watching, will retry): $msg"; $lastErr = $msg }
+                }
                 Start-Sleep -Seconds 2
             }
             Log "Window watcher stopped"

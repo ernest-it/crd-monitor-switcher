@@ -13,7 +13,9 @@ scrolling around a giant multi-monitor desktop.
 - Saves your monitor layout (positions, rotation, resolution) and every window's position
 - Turns off every monitor except the one you choose (default: your primary display)
 - Disables the screen saver and the "turn off display" timeout
-- Starts a watcher that pulls windows back on screen whenever CRD resizes the display
+- Starts a watcher that pulls windows back on screen whenever CRD resizes the display, and switches back to
+  the single monitor if the other displays come back on mid-session (for example a monitor that reconnects
+  after losing signal)
 
 **When you disconnect:**
 - Restores your exact monitor layout (falls back to Windows' "Extend" if that's not possible, e.g. after a reboot)
@@ -54,10 +56,14 @@ That's it. Connect from another device and the other monitors switch off.
 ## Manual use
 
 ```powershell
-.\CrdMonitors.ps1 remote [-KeepMonitor "name"]   # switch to single-monitor mode now
-.\CrdMonitors.ps1 local                          # restore everything now
-.\CrdMonitors.ps1 list                           # show active displays
+.\CrdMonitors.ps1 remote -Force [-KeepMonitor "name"]   # switch to single-monitor mode now
+.\CrdMonitors.ps1 local -Force                          # restore everything now
+.\CrdMonitors.ps1 list                                  # show active displays
 ```
+
+Without `-Force`, `remote` and `local` only act when they match the newest Chrome Remote Desktop event
+(connected / disconnected). That keeps a connection that drops within a second from leaving the PC stuck
+in single-monitor mode.
 
 ## How it works
 
@@ -92,6 +98,9 @@ State and the log live in `%LOCALAPPDATA%\CrdMonitorSwitcher\` (`CrdMonitors.log
 - Windows you move during the remote session go back to their pre-session position on disconnect;
   windows opened during the session are left alone.
 - Windows belonging to programs running as administrator can't be moved by a normal-privilege script.
+- The single-monitor layout is saved to Windows' display settings for the session, so reconnecting monitors
+  don't undo it. If you later use the PC with a different set of monitors connected than at disconnect,
+  Windows may still show one display; press Win+P and choose Extend once.
 - If the PC reboots mid-session, the saved layout can't be re-applied exactly (adapter IDs change),
   so it falls back to Windows' "Extend" topology.
 
